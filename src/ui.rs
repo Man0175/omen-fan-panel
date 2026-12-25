@@ -2,6 +2,7 @@
 use std::{
     cell::RefCell,
     os::windows::process::CommandExt,
+    path::PathBuf,
     process::Command,
     sync::atomic::Ordering::Relaxed,
     time::{Duration, Instant},
@@ -11,13 +12,13 @@ use windows::{
     Win32::{
         Foundation::*,
         Graphics::{Dwm::*, Gdi::*},
-        System::{LibraryLoader::GetModuleHandleW, Threading::CreateMutexW},
+        System::{LibraryLoader::GetModuleHandleW, SystemInformation::GetSystemDirectoryW, Threading::CreateMutexW},
         UI::{HiDpi::*, Shell::*, WindowsAndMessaging::*},
     },
     core::{BOOL, HSTRING, PCWSTR, w},
 };
 
-use crate::{Act, R, View, WARN_CPU, WARN_GPU, Worker, journal, spawn_worker};
+use crate::{Act, Mode, R, View, Worker, journal, on_ac, spawn_worker};
 
 // COLORREF is 0x00BBGGRR
 pub const GREY: u32 = 0xB8B0A8;
@@ -36,8 +37,8 @@ const CLASS: PCWSTR = w!("OmenPanelWindow");
 const WM_TRAY: u32 = WM_APP + 1;
 /// The worker published new data; wparam = 1 when the overheat guard kicked in.
 const WM_VIEW: u32 = WM_APP + 2;
-/// Seconds without a sign of life before the worker is replaced.
-const HUNG: u32 = 15;
+/// Silence from the worker after which the window says so.
+const STUCK: Duration = Duration::from_secs(5);
 const MENU_SHOW: usize = 1;
 const MENU_AUTORUN: usize = 2;
 const MENU_EXIT: usize = 3;
@@ -46,12 +47,8 @@ struct Ui {
     worker: Worker,
     v: View,
     tip: String,
-    beat: u32,
-    idle: u32,
-    hung: u32,
-    /// Clicks the worker has not confirmed yet; replayed if it has to be replaced.
-    pending: Vec<Act>,
-    acked: u32,
+    last_view: Instant,
+    ac: bool,
     font: HFONT,
     icon: HICON,
     dpi: i32,
@@ -67,17 +64,60 @@ fn with<T>(f: impl FnOnce(&mut Ui) -> T) -> Option<T> {
 }
 
 // ------------------------------------------------------------------- autostart
+/// Admin-only folder: a task that runs elevated must not point at a file any program
+/// of the user can replace.
+fn install_dir() -> Option<PathBuf> {
+    let mut b = [0u16; MAX_PATH as usize];
+    // not %ProgramFiles%: the user's own environment can override that
+    unsafe { SHGetFolderPathW(None, CSIDL_PROGRAM_FILES as i32, None, 0, &mut b) }.ok()?;
+    Some(PathBuf::from(wide(&b)).join("OmenPanel"))
+}
+
+/// Config, journal and recordings: the installed copy's folder, else next to the exe.
+pub fn data_dir() -> PathBuf {
+    let own = || std::env::current_exe().ok().and_then(|e| Some(e.parent()?.to_path_buf()));
+    install_dir().filter(|d| d.is_dir()).or_else(own).unwrap_or_default()
+}
+
+/// Copy this exe (and the config, once) to the install folder.
+fn install() -> R<PathBuf> {
+    let src = std::env::current_exe()?;
+    let dir = install_dir().ok_or("нет Program Files")?;
+    let dst = dir.join("omen.exe");
+    if src != dst {
+        std::fs::create_dir_all(&dir)?;
+        if dst.exists() {
+            std::fs::rename(&dst, dir.join("omen.old.exe"))?; // works even while it runs
+        }
+        std::fs::copy(&src, &dst)?;
+        let (from, to) = (src.with_file_name("omen.cfg"), dir.join("omen.cfg"));
+        if from.exists() && !to.exists() {
+            std::fs::copy(from, to)?;
+        }
+    }
+    Ok(dst)
+}
+
+fn wide(b: &[u16]) -> String {
+    String::from_utf16_lossy(b.split(|&c| c == 0).next().unwrap_or_default())
+}
+
+/// Run a tool from System32 by full path: by name, Windows looks next to our exe first.
 fn quiet(exe: &str, args: &[&str]) -> bool {
     const CREATE_NO_WINDOW: u32 = 0x0800_0000;
-    Command::new(exe)
+    let mut b = [0u16; MAX_PATH as usize];
+    unsafe { GetSystemDirectoryW(Some(&mut b)) };
+    let sys = PathBuf::from(wide(&b));
+    Command::new(sys.join(exe))
         .args(args)
+        .env("PSModulePath", sys.join("WindowsPowerShell\\v1.0\\Modules"))
         .creation_flags(CREATE_NO_WINDOW)
         .status()
         .is_ok_and(|s| s.success())
 }
 
 fn powershell(script: &str) -> bool {
-    quiet("powershell.exe", &["-NoProfile", "-NonInteractive", "-Command", script])
+    quiet("WindowsPowerShell\\v1.0\\powershell.exe", &["-NoProfile", "-NonInteractive", "-Command", script])
 }
 
 fn autorun_on() -> bool {
@@ -90,7 +130,13 @@ pub fn set_autorun(on: bool) -> bool {
     if !on {
         return powershell("$ErrorActionPreference='Stop'; Unregister-ScheduledTask OmenPanel -Confirm:$false");
     }
-    let Ok(exe) = std::env::current_exe() else { return false };
+    let exe = match install() {
+        Ok(p) => p,
+        Err(e) => {
+            journal(&format!("Не скопировать в Program Files: {e}"));
+            return false;
+        }
+    };
     let exe = exe.display().to_string().replace('\'', "''");
     powershell(&format!(
         "$ErrorActionPreference='Stop'; $u=[Security.Principal.WindowsIdentity]::GetCurrent().Name; \
@@ -131,7 +177,7 @@ fn show(hwnd: HWND) {
         let _ = ShowWindow(hwnd, SW_SHOWNORMAL);
         let _ = SetForegroundWindow(hwnd);
     }
-    watchdog(hwnd); // tells the worker that somebody is looking
+    on_timer(hwnd); // tells the worker that somebody is looking
 }
 
 fn menu(hwnd: HWND) {
@@ -168,55 +214,27 @@ fn is_open(hwnd: HWND) -> bool {
     unsafe { IsWindowVisible(hwnd).as_bool() && !IsIconic(hwnd).as_bool() }
 }
 
-fn start_worker(hwnd: HWND) -> R<Worker> {
+fn start_worker(hwnd: HWND) -> Worker {
     let h = hwnd.0 as isize; // HWND is not Send, PostMessage is thread-safe
-    spawn_worker(is_open(hwnd), move |hot| unsafe {
+    spawn_worker(move |hot| unsafe {
         let _ = PostMessageW(Some(HWND(h as _)), WM_VIEW, WPARAM(hot as usize), LPARAM(0));
     })
 }
 
-/// Once a second: replace a worker stuck inside a BIOS or driver call.
-fn watchdog(hwnd: HWND) {
+fn on_timer(hwnd: HWND) {
     let visible = is_open(hwnd);
-    let hung = with(|u| {
-        u.worker.visible.store(visible, Relaxed);
-        let beat = u.worker.beat.load(Relaxed);
-        u.idle = if beat == u.beat { u.idle + 1 } else { 0 };
-        if beat != u.beat && u.idle == 0 && beat > 3 {
-            u.hung = 0;
-        }
-        u.beat = beat;
-        if u.idle == 5 {
-            u.v.connected = false;
-            unsafe {
-                let _ = InvalidateRect(Some(hwnd), None, false);
-            }
-        }
-        // back off, so a dead BIOS does not collect threads
-        u.idle >= HUNG << u.hung.min(6)
-    });
-    if hung == Some(true) {
-        journal("Опрос завис, перезапускаю его");
-        if let Ok(w) = start_worker(hwnd) {
-            with(|u| {
-                for a in &u.pending {
-                    let _ = w.tx.send(*a);
-                }
-                (u.worker, u.beat, u.idle, u.hung, u.acked) = (w, 0, 0, u.hung + 1, 0);
-            });
+    with(|u| u.worker.visible.store(visible, Relaxed));
+    if visible {
+        unsafe {
+            let _ = InvalidateRect(Some(hwnd), None, false); // "stuck" and old messages
         }
     }
 }
 
 fn on_view(hwnd: HWND, hot: bool) {
     let new_tip = with(|u| {
-        if u.worker.beat.load(Relaxed) == 0 {
-            return false; // late message from a replaced worker
-        }
         u.v = u.worker.view.lock().unwrap().clone();
-        let n = (u.v.done - u.acked) as usize;
-        u.acked = u.v.done;
-        u.pending.drain(..n.min(u.pending.len()));
+        u.last_view = Instant::now();
         let tip = u.v.tip();
         let new = tip != u.tip;
         u.tip = tip;
@@ -276,18 +294,21 @@ impl Ui {
         let fan = a.lv.map_or(0.0, |l| l.0 as f32 / a.cfg.ceil1 as f32);
         let rows = [
             (
-                "CPU",
+                "Плата",
                 deg(a.t),
                 a.t.unwrap_or(0) as f32 / 100.0,
-                heat(a.t, WARN_CPU),
-                format!("{}%  ОЗУ {:.1}/{:.0}", a.load.map_or(nd(), |l| format!("{l:.0}")), a.ram.0, a.ram.1),
+                heat(a.t, a.cfg.guard_cpu as i32),
+                format!("CPU {}%  ОЗУ {:.1}/{:.0}", a.load.map_or(nd(), |l| format!("{l:.0}")), a.ram.0, a.ram.1),
             ),
             (
                 "GPU",
                 deg(gt),
                 gt.unwrap_or(0) as f32 / 100.0,
-                heat(gt, WARN_GPU),
-                a.gpu.as_ref().map_or(nd(), |g| format!("{}%  {:.0} Вт  {} МГц", g.util, g.w, g.mhz)),
+                heat(gt, a.cfg.guard_gpu as i32),
+                a.gpu.as_ref().map_or(nd(), |g| {
+                    let n = |v: Option<u32>| v.map_or(nd(), |v| v.to_string());
+                    format!("{}%  {} Вт  {} МГц", n(g.util), n(g.w.map(|w| w.round() as u32)), n(g.mhz))
+                }),
             ),
             (
                 "Кулеры",
@@ -300,7 +321,7 @@ impl Ui {
         for (i, (name, val, frac, col, info)) in rows.iter().enumerate() {
             let y = 8 + i as i32 * 24;
             text([12, y, 50, 22], name, DIM, DT_LEFT);
-            text([46, y, 36, 22], val, *col, DT_LEFT);
+            text([51, y, 32, 22], val, *col, DT_LEFT);
             fill([84, y + 8, 78, 6], BTN);
             fill([84, y + 8, (78.0 * frac.clamp(0.0, 1.0)) as i32, 6], *col);
             text([168, y, 140, 22], info, WHITE, DT_RIGHT);
@@ -310,12 +331,16 @@ impl Ui {
             text(r, &label, if on { BG } else { WHITE }, DT_CENTER);
         }
         let status = [12, 141, W - 24, 20];
-        if !a.connected {
+        if self.last_view.elapsed() > STUCK {
+            text(status, "BIOS не отвечает, жду…", RED, DT_LEFT);
+        } else if !a.connected {
             text(status, "Нет связи с BIOS, переподключаюсь…", RED, DT_LEFT);
         } else if Instant::now() < a.msg.2 {
             text(status, &a.msg.0, a.msg.1, DT_LEFT);
-        } else if a.overheated {
+        } else if a.latched {
             text(status, "Был перегрев: максимум до перезагрузки", RED, DT_LEFT);
+        } else if a.forced {
+            text(status, "Защита: максимум, пока не остынет", RED, DT_LEFT);
         }
     }
 }
@@ -346,6 +371,7 @@ fn key(c: char) -> Option<Act> {
         '+' | '=' => Act::Nudge(1),
         '-' => Act::Nudge(-1),
         'a' | 'ф' => Act::Auto,
+        'c' | 'с' => Act::Curve,
         'p' | 'з' => Act::Perf,
         'g' | 'п' => Act::Tgp,
         'l' | 'д' => Act::Log,
@@ -356,13 +382,13 @@ fn key(c: char) -> Option<Act> {
 fn act(hwnd: HWND, a: Act) {
     with(|u| {
         let _ = u.worker.tx.send(a);
-        u.pending.push(a);
         // instant feedback; the worker's next view brings the real state
         match a {
-            Act::Auto => (u.v.forced, u.v.cfg.manual) = (false, false),
+            Act::Auto => (u.v.forced, u.v.cfg.mode) = (false, Mode::Auto),
+            Act::Curve => (u.v.forced, u.v.cfg.mode) = (false, Mode::Curve),
             Act::Pct(p) => {
                 let (f1, f2) = u.v.preset(p);
-                (u.v.forced, u.v.cfg.manual, u.v.cfg.f1, u.v.cfg.f2) = (false, true, f1, f2);
+                (u.v.forced, u.v.cfg.mode, u.v.cfg.f1, u.v.cfg.f2) = (false, Mode::Manual, f1, f2);
             }
             _ => {}
         }
@@ -374,7 +400,7 @@ fn act(hwnd: HWND, a: Act) {
 
 extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
     match msg {
-        WM_TIMER => watchdog(hwnd),
+        WM_TIMER => on_timer(hwnd),
         WM_VIEW => on_view(hwnd, wp.0 == 1),
         WM_PAINT => on_paint(hwnd),
         WM_ERASEBKGND => return LRESULT(1),
@@ -413,19 +439,23 @@ extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRES
             _ => {}
         },
         WM_POWERBROADCAST if [PBT_APMRESUMEAUTOMATIC, PBT_APMPOWERSTATUSCHANGE].contains(&(wp.0 as u32)) => {
+            // the status event also fires on every battery percent
+            let (ac, woke) = (on_ac(), wp.0 as u32 == PBT_APMRESUMEAUTOMATIC);
             with(|u| {
-                u.pending.push(Act::Restore);
-                let _ = u.worker.tx.send(Act::Restore);
+                if woke || ac != u.ac {
+                    let _ = u.worker.tx.send(Act::Restore);
+                }
+                u.ac = ac;
             });
             return LRESULT(1);
         }
         WM_DESTROY => {
             tray(hwnd, NIM_DELETE);
             if let Some(u) = UI.take() {
-                // the worker drops its end after releasing the fans; do not wait for a hung one
+                // the worker ends after releasing the fans; do not wait for a hung one
                 let _ = u.worker.tx.send(Act::Quit);
                 let t0 = Instant::now();
-                while std::sync::Arc::strong_count(&u.worker.beat) > 1 && t0.elapsed() < Duration::from_secs(4) {
+                while !u.worker.thread.is_finished() && t0.elapsed() < Duration::from_secs(4) {
                     std::thread::sleep(Duration::from_millis(20));
                 }
             }
@@ -490,9 +520,9 @@ pub fn run(hidden: bool) -> R<()> {
             WINDOW_EX_STYLE(0), CLASS, w!("OMEN"), style,
             area.right - w - 8, area.bottom - h - 8, w, h, None, None, Some(inst), None,
         )?;
-        let worker = start_worker(hwnd)?;
+        let worker = start_worker(hwnd);
         let v = worker.view.lock().unwrap().clone();
-        let ui = Ui { worker, v, tip: String::new(), beat: 0, idle: 0, hung: 0, pending: vec![], acked: 0, font, icon: small, dpi, taskbar_created };
+        let ui = Ui { worker, v, tip: String::new(), last_view: Instant::now(), ac: on_ac(), font, icon: small, dpi, taskbar_created };
         UI.set(Some(ui));
         journal("Запуск");
         let dark = BOOL(1);
@@ -503,7 +533,7 @@ pub fn run(hidden: bool) -> R<()> {
         if !hidden {
             let _ = ShowWindow(hwnd, SW_SHOWNORMAL);
         }
-        watchdog(hwnd);
+        on_timer(hwnd);
         SetTimer(Some(hwnd), 1, 1000, None);
 
         let mut m = MSG::default();
